@@ -9,7 +9,8 @@ re-signed** - without the apk growing by the size of a second copy of itself.
 
 Qrylz is a command line tool. It merges split apks, reads the original signing
 certificate, injects a small payload and writes the patched apk out. The result is
-**not signed**, sign it with your own key afterwards.
+**not signed** unless `--sign` is given; pass `--sign` to sign it with the bundled
+Android test key, or `--sign <apk>` to sign an apk without patching it.
 
 ```
  original.apk  73.8 MB
@@ -64,21 +65,32 @@ kept, and checks the result against the original size and SHA-256.
 ## Usage
 
 ```bash
-java -jar qrylz.jar -i app.apk -o patched.apk
+# patch and sign
+java -jar qrylz.jar -i app.apk -o patched.apk -s
+
+# only sign an existing apk
+java -jar qrylz.jar -s app.apk -o signed.apk
 ```
 
-The jar is self contained, the native hook is bundled in it.
+`-s` without a value signs the patched output. `-s <apk>` signs that apk without
+patching it. Signing uses the bundled Android test key (v1/v2/v3).
+
+The jar is self contained, the native hook is bundled in it. `-o` defaults to
+`<input>_qrylz.apk`; `--payload` and `--lib` default to the bundled payload dex and
+native hook.
 
 ```
-Usage: qrylz [-hV] -i=<apk> -o=<apk> [--payload=<dex>] [--lib=<so>]
+Usage: qrylz [OPTIONS]
 
-  -i, --input=<apk>    Input APK or split APK set (.apk, .apks, .xapk, .apkm)
-  -o, --output=<apk>   Output APK (not signed)
-      --payload=<dex>  Payload dex to inject. Defaults to the bundled payload.dex.
-      --lib=<so>       Native hook to inject as lib/arm64-v8a/libqrylz_hook.so.
-                       Defaults to the one bundled in this jar.
-  -h, --help           Show this help message and exit.
-  -V, --version        Print version information and exit.
+Patches an APK so signature verification keeps working after re-signing.
+
+  -i, --input=<apk>     Input APK or split set
+  -o, --output=<apk>    Output APK
+  -s, --sign[=<apk>]    Sign patched APK; -s <apk> signs only
+      --payload=<dex>   Payload dex (default: bundled)
+      --lib=<so>        Native hook .so (default: bundled)
+  -h, --help            Show this help message and exit.
+  -V, --version         Print version information and exit.
 ```
 
 ## Build
@@ -87,8 +99,8 @@ Usage: qrylz [-hV] -i=<apk> -o=<apk> [--payload=<dex>] [--lib=<so>]
 ./gradlew shadowJar
 ```
 
-The fat jar lands in `build/libs/qrylz.jar` and is about 2.7 MB. It contains the payload
-dex and the native hook for every abi, so one download is enough.
+The fat jar lands in `build/libs/qrylz.jar` and is about 3 MB. It contains the payload
+dex, the signing key and the native hook for every abi, so one download is enough.
 
 Two things are needed besides a JDK 17:
 
@@ -167,6 +179,7 @@ runs.
 | `.../ManifestEditor.java` | patches the binary manifest with ARSCLib |
 | `.../ApkOverlapper.java` | writes the apk with the original as its prefix |
 | `.../DexInjector.java` | patches the payload dex with dexlib2 |
+| `.../Signer.java` | signs the output with the bundled Android test key |
 | `payload/` | the runtime half, compiled to `payload.dex` with the SDK `d8` |
 | `native/` | the native hook, built with the NDK |
 
@@ -203,6 +216,7 @@ elf types of the platform take care of that.
 | --- | --- | --- | --- |
 | **ARSCLib** | [REAndroid/ARSCLib](https://github.com/REAndroid/ARSCLib) | Apache 2.0 | reading and writing the binary `AndroidManifest.xml`, the resource table and the apk |
 | **smali-dexlib2** | [AOSP smali](https://github.com/google/smali) | Apache 2.0 | reading, patching and writing the dex files |
+| **apksig** | [Android apksig](https://android.googlesource.com/platform/tools/apksig) | Apache 2.0 | signing the output APK (v1/v2/v3) |
 | **Picocli** | [remkop/picocli](https://github.com/remkop/picocli) | Apache 2.0 | the command line interface |
 | **Guava** | [google/guava](https://github.com/google/guava) | Apache 2.0 | a dependency of dexlib2 |
 

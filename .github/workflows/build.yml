@@ -27,8 +27,8 @@ jobs:
           set -e
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platforms;android-36" "build-tools;36.1.0" "ndk;29.0.14206865" "cmake;4.1.2"
-          echo "ANDROID_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          "$SDKMANAGER" "platforms;android-36" "build-tools;37.0.0" "ndk;30.0.16248370" "cmake;4.1.2"
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
 
       - name: Point the build at the SDK
         run: echo "sdk.dir=$ANDROID_HOME" > local.properties

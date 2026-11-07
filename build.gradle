@@ -12,7 +12,7 @@ group = 'alienkrishn.qrylz'
 
 // The version of the tool. This is the only place it is written down, the command line
 // reads it from a resource that is generated from it.
-version = '1.0.4'
+version = '1.0.5'
 
 // Compiled with whatever JDK runs Gradle, but the bytecode stays on Java 17 so the jar
 // runs on older JVMs.
@@ -34,6 +34,8 @@ dependencies {
     implementation 'com.github.REAndroid:ARSCLib:V1.4.0'
     // DEX reading/writing/patching.
     implementation 'com.android.tools.smali:smali-dexlib2:3.0.10'
+    // APK signing (v1/v2/v3).
+    implementation 'com.android.tools.build:apksig:8.13.0'
 
     testImplementation project(':payload')
 }
@@ -55,16 +57,44 @@ def sdkDir = {
     return System.getenv('ANDROID_HOME') ?: System.getenv('ANDROID_SDK_ROOT')
 }
 
-def ndkDir = {
-    def dir = new File(sdkDir() ?: '', 'ndk')
-    def found = dir.listFiles()?.findAll { it.isDirectory() }?.sort { it.name }
+def latestDir = { File root ->
+    def found = root.listFiles()?.findAll { it.isDirectory() }?.sort { it.name }
     return found ? found.last() : null
 }
 
+// The NDK and cmake can live in the SDK, or next to it as the Termux packages
+// (android-ndk, android-cmake) install them.
+def ndkDir = {
+    def env = System.getenv('ANDROID_NDK_HOME') ?: System.getenv('ANDROID_NDK_ROOT')
+            ?: System.getenv('ANDROID_NDK')
+    if (env != null && !env.isEmpty()) {
+        return new File(env)
+    }
+    def sdk = sdkDir()
+    if (sdk == null) {
+        return null
+    }
+    def latest = latestDir(new File(sdk, 'ndk'))
+    if (latest != null) {
+        return latest
+    }
+    def termux = new File(new File(sdk).parentFile, 'android-ndk')
+    return new File(termux, 'source.properties').isFile() ? termux : null
+}
+
 def cmakeBin = {
-    def dir = new File(sdkDir() ?: '', 'cmake')
-    def found = dir.listFiles()?.findAll { it.isDirectory() }?.sort { it.name }
-    return found ? new File(found.last(), 'bin/cmake') : null
+    def sdk = sdkDir()
+    if (sdk == null) {
+        return null
+    }
+    for (File root : [new File(sdk, 'cmake'),
+                      new File(new File(sdk).parentFile, 'android-cmake')]) {
+        def latest = latestDir(root)
+        if (latest != null) {
+            return new File(latest, 'bin/cmake')
+        }
+    }
+    return null
 }
 
 // The abis the native hook is built for.
@@ -85,7 +115,7 @@ tasks.register('buildNativeHook', Exec) {
             set -e
             for ABI in ${abis}; do
                 echo "building the native hook for ${'$'}{ABI}"
-                "${cmakeBin().absolutePath}" \
+                "${cmakeBin().absolutePath}" --fresh \
                     -DCMAKE_TOOLCHAIN_FILE="${ndkDir().absolutePath}/build/cmake/android.toolchain.cmake" \
                     -DANDROID_ABI="${'$'}{ABI}" \
                     -DANDROID_PLATFORM=android-24 \

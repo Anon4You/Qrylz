@@ -36,16 +36,20 @@ import java.util.zip.ZipFile;
  *   <li>patch the manifest so the payload starts before the application class</li>
  *   <li>patch the signature placeholder inside the payload dex</li>
  *   <li>write the original apk as a prefix and append the payload</li>
+ *   <li>optionally sign the result</li>
  * </ol>
  * The original apk stays inside the new one, byte for byte, so the payload can serve it
- * to a check that reads the certificate out of the apk file. The result is not signed, it
- * has to be signed with a key afterwards.
+ * to a check that reads the certificate out of the apk file. The result is signed only
+ * when {@code --sign} is given; {@code --sign <apk>} signs an apk without patching it.
  */
 @Command(
         name = "qrylz",
         mixinStandardHelpOptions = true,
         versionProvider = Qrylz.Version.class,
         sortOptions = false,
+        abbreviateSynopsis = true,
+        usageHelpAutoWidth = true,
+        usageHelpWidth = 55,
         description = "Patches an APK so signature verification keeps working after re-signing."
 )
 public final class Qrylz implements Callable<Integer> {
@@ -66,21 +70,25 @@ public final class Qrylz implements Callable<Integer> {
      */
     private static final String[] HOOK_ABIS = {"arm64-v8a", "armeabi-v7a", "x86_64", "x86"};
 
-    @Option(names = {"-i", "--input"}, required = true, paramLabel = "<apk>",
-            description = "Input APK or split APK set (.apk, .apks, .xapk, .apkm)")
+    @Option(names = {"-i", "--input"}, paramLabel = "<apk>",
+            description = "Input APK or split set")
     private File input;
 
     @Option(names = {"-o", "--output"}, paramLabel = "<apk>",
-            description = "Output APK (not signed). Defaults to <input>_qrylz.apk next to the input.")
+            description = "Output APK")
     private File output;
 
+    @Option(names = {"-s", "--sign"}, arity = "0..1", fallbackValue = "true",
+            paramLabel = "<apk>",
+            description = "Sign patched APK; -s <apk> signs only")
+    private String sign;
+
     @Option(names = {"--payload"}, paramLabel = "<dex>",
-            description = "Payload dex to inject. Defaults to the bundled payload.dex.")
+            description = "Payload dex (default: bundled)")
     private File payload;
 
     @Option(names = {"--lib"}, paramLabel = "<so>",
-            description = "Native hook to inject as lib/<abi>/lib" + NATIVE_HOOK
-                    + ".so. Defaults to the one bundled in this jar.")
+            description = "Native hook .so (default: bundled)")
     private File nativeHook;
 
     @Override
@@ -88,6 +96,20 @@ public final class Qrylz implements Callable<Integer> {
         if (!Identity.valid()) {
             System.err.println("qrylz: this build has been modified, refusing to run");
             return 1;
+        }
+        boolean signOnly = sign != null && !sign.equals("true");
+        if (signOnly && input != null) {
+            System.err.println("qrylz: use -i with -s to patch and sign,"
+                    + " or -s <apk> to sign an APK without patching");
+            return 2;
+        }
+        if (signOnly) {
+            return signOnly(new File(sign));
+        }
+        if (input == null) {
+            System.err.println("qrylz: an input APK is required"
+                    + " (-i <apk>, or -s <apk> to only sign)");
+            return 2;
         }
         if (!input.exists()) {
             System.err.println("qrylz: input does not exist: " + input.getAbsolutePath());
@@ -145,7 +167,7 @@ public final class Qrylz implements Callable<Integer> {
                     "lib/" + abi + "/lib" + NATIVE_HOOK + ".so", readNativeHook(abi)));
         }
 
-        File target = output != null ? output : defaultOutput(input);
+        File target = output != null ? output : defaultOutput(input, "_qrylz.apk");
         File parent = target.getAbsoluteFile().getParentFile();
         if (parent != null) {
             Files.createDirectories(parent.toPath());
@@ -154,7 +176,34 @@ public final class Qrylz implements Callable<Integer> {
         log("written: " + Ansi.green(target.getAbsolutePath())
                 + " (" + target.length() + " bytes, origin " + written + " bytes)");
 
-        log("done - sign the output APK with your own key before installing it");
+        if (sign != null) {
+            log("signing: " + target);
+            Signer.sign(target, target);
+            log("signed: " + Ansi.green(target.getAbsolutePath())
+                    + " (" + target.length() + " bytes)");
+            log("done - install the signed APK");
+        } else {
+            log("done - sign the output APK with your own key before installing it");
+        }
+        return 0;
+    }
+
+    /**
+     * Signs the given apk without patching it.
+     *
+     * @param apk apk to sign
+     * @return the exit code
+     */
+    private int signOnly(File apk) throws Exception {
+        if (!apk.isFile()) {
+            System.err.println("qrylz: input does not exist: " + apk.getAbsolutePath());
+            return 2;
+        }
+        File target = output != null ? output : defaultOutput(apk, "_signed.apk");
+        log("signing: " + apk);
+        Signer.sign(apk, target);
+        log("signed: " + Ansi.green(target.getAbsolutePath())
+                + " (" + target.length() + " bytes)");
         return 0;
     }
 
@@ -177,16 +226,16 @@ public final class Qrylz implements Callable<Integer> {
     }
 
     /**
-     * @return the file the patched apk is written to when no output was given
+     * @return the default output file for the given input
      */
-    private static File defaultOutput(File input) {
+    private static File defaultOutput(File input, String suffix) {
         String name = input.getName();
         int dot = name.lastIndexOf('.');
         if (dot > 0) {
             name = name.substring(0, dot);
         }
         File parent = input.getAbsoluteFile().getParentFile();
-        return new File(parent, name + "_qrylz.apk");
+        return new File(parent, name + suffix);
     }
 
     /**
