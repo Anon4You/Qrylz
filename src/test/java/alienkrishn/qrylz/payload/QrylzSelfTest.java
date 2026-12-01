@@ -1,13 +1,23 @@
 package alienkrishn.qrylz.payload;
 
 import alienkrishn.qrylz.ApkOverlapper;
+import alienkrishn.qrylz.SignatureExtractor;
+
+import com.android.apksig.ApkSigner;
+import com.android.apksig.ApkSigner.SignerConfig;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyFactory;
+import java.security.PrivateKey;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
@@ -23,6 +33,7 @@ public final class QrylzSelfTest {
     public static void main(String[] args) throws Exception {
         testOriginRoundTrip();
         testApkPath();
+        testV3OnlySignature();
         System.out.println("self-test passed");
     }
 
@@ -43,6 +54,15 @@ public final class QrylzSelfTest {
             check(restored != null, "restored file");
             check(Arrays.equals(source, Files.readAllBytes(restored.toPath())),
                     "round-trip bytes");
+
+            Path compacted = dir.resolve("compacted.apk");
+            ApkOverlapper.compact(patched.toFile(), compacted.toFile());
+            check(compacted.toFile().length() < patched.toFile().length(),
+                    "compact drops the old layout");
+            File restoredAfterRepack = OriginRestorer.restore(compacted.toFile(), dir.toString());
+            check(restoredAfterRepack != null, "restored file after compact");
+            check(Arrays.equals(source, Files.readAllBytes(restoredAfterRepack.toPath())),
+                    "round-trip bytes after compact");
         } finally {
             delete(dir);
         }
@@ -98,6 +118,48 @@ public final class QrylzSelfTest {
                 "not an apk");
         check(!ApkPathMatcher.matches(null, "/data/app/com.example/base.apk"),
                 "missing package");
+    }
+
+    private static void testV3OnlySignature() throws Exception {
+        Path dir = Files.createTempDirectory("qrylz-v3-signature-");
+        try {
+            Path unsigned = dir.resolve("unsigned.apk");
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            try (ZipOutputStream zip = new ZipOutputStream(buffer)) {
+                put(zip, "AndroidManifest.xml", bytes("manifest"));
+            }
+            Files.write(unsigned, buffer.toByteArray());
+
+            X509Certificate certificate;
+            try (InputStream in = QrylzSelfTest.class.getResourceAsStream("/keys/testkey.x509.pem")) {
+                certificate = (X509Certificate) CertificateFactory.getInstance("X.509")
+                        .generateCertificate(in);
+            }
+            PrivateKey key;
+            try (InputStream in = QrylzSelfTest.class.getResourceAsStream("/keys/testkey.pk8")) {
+                key = KeyFactory.getInstance("RSA")
+                        .generatePrivate(new PKCS8EncodedKeySpec(in.readAllBytes()));
+            }
+
+            Path signed = dir.resolve("signed.apk");
+            new ApkSigner.Builder(List.of(new SignerConfig.Builder("qrylz", key,
+                    List.of(certificate)).build()))
+                    .setV1SigningEnabled(false)
+                    .setV2SigningEnabled(false)
+                    .setV3SigningEnabled(true)
+                    .setV4SigningEnabled(false)
+                    .setMinSdkVersion(28)
+                    .setInputApk(unsigned.toFile())
+                    .setOutputApk(signed.toFile())
+                    .build()
+                    .sign();
+
+            check(Arrays.equals(certificate.getEncoded(),
+                    SignatureExtractor.extract(signed.toFile()).getCertificateDer()),
+                    "v3-only certificate");
+        } finally {
+            delete(dir);
+        }
     }
 
     private static byte[] bytes(String value) {

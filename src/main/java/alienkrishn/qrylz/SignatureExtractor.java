@@ -1,24 +1,29 @@
 package alienkrishn.qrylz;
 
-import com.reandroid.apk.ApkModule;
-import com.reandroid.archive.block.ApkSignatureBlock;
-import com.reandroid.archive.block.CertificateBlock;
+import com.android.apksig.apk.ApkFormatException;
+import com.android.apksig.apk.ApkSigningBlockNotFoundException;
+import com.android.apksig.apk.ApkUtils;
+import com.android.apksig.internal.apk.ApkSigningBlockUtils;
+import com.android.apksig.internal.apk.v2.V2SchemeSigner;
+import com.android.apksig.internal.apk.v3.V3SchemeSigner;
+import com.android.apksig.internal.util.Pair;
+import com.android.apksig.util.DataSources;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.security.MessageDigest;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.Base64;
-import java.util.Collections;
 import java.util.Enumeration;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.zip.ZipEntry;
@@ -40,6 +45,9 @@ import java.util.zip.ZipOutputStream;
 public final class SignatureExtractor {
 
     private static final String META_INF = "META-INF/";
+
+    /** apksig exposes no constant for the v3.1 block id. */
+    private static final int V31_BLOCK_ID = 0x1b93ad61;
 
     private SignatureExtractor() {
     }
@@ -143,21 +151,41 @@ public final class SignatureExtractor {
     }
 
     /**
-     * Reads the certificate out of the APK signature scheme v2/v3 block.
+     * Reads the certificate out of the APK signature scheme v2/v3/v3.1 block.
      * <p>
      * That block sits between the last entry and the central directory and holds the
-     * signing certificate in its own format, so it is read through ARSCLib instead of the
-     * zip api.
+     * signing certificate in its own format. ARSCLib cannot read v3 (it keeps the block
+     * as an unknown scheme with no certificates), so the block is read with apksig, which
+     * knows every scheme. The block is only parsed, not verified, so a modified APK that
+     * still carries the original block yields its certificate as well.
      */
     private static byte[] readSignatureBlockCertificate(File apk) throws IOException {
-        try (ApkModule module = ApkModule.loadApkFile(apk)) {
-            ApkSignatureBlock block = module.getApkSignatureBlock();
-            if (block != null) {
-                Iterator<CertificateBlock> certificates = block.getCertificates();
-                if (certificates.hasNext()) {
-                    return certificates.next().getCertificateBytes();
+        try (RandomAccessFile file = new RandomAccessFile(apk, "r")) {
+            ApkUtils.ApkSigningBlock block =
+                    ApkUtils.findApkSigningBlock(DataSources.asDataSource(file));
+            List<Pair<byte[], Integer>> entries =
+                    ApkSigningBlockUtils.getApkSignatureBlocks(block.getContents());
+            // The newest scheme wins, because with a rotated key Android reports the
+            // v3.1/v3 signer, not the v2 one.
+            int[] newestFirst = {
+                    V31_BLOCK_ID,
+                    V3SchemeSigner.APK_SIGNATURE_SCHEME_V3_BLOCK_ID,
+                    V2SchemeSigner.APK_SIGNATURE_SCHEME_V2_BLOCK_ID,
+            };
+            for (int id : newestFirst) {
+                for (Pair<byte[], Integer> entry : entries) {
+                    if (entry.getSecond() != id) {
+                        continue;
+                    }
+                    List<Pair<List<X509Certificate>, byte[]>> signers =
+                            ApkSigningBlockUtils.getApkSignatureBlockSigners(entry.getFirst());
+                    if (!signers.isEmpty() && !signers.get(0).getFirst().isEmpty()) {
+                        return signers.get(0).getFirst().get(0).getEncoded();
+                    }
                 }
             }
+        } catch (ApkSigningBlockNotFoundException | ApkFormatException | CertificateException e) {
+            throw new IOException("Cannot read the APK signature block of " + apk, e);
         }
         throw new IOException("No signing certificate found in " + apk
                 + " (neither a v1 META-INF signature nor a v2/v3 signature block)");

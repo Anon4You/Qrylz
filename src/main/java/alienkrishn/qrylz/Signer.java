@@ -46,15 +46,19 @@ final class Signer {
             Files.createDirectories(parent.toPath());
         }
         File temporary = File.createTempFile("qrylz-signed-", ".apk", parent);
+        File repacked = File.createTempFile("qrylz-repacked-", ".apk", parent);
         boolean moved = false;
         try {
+            // Drop the original apk prefix the patch layout leaves in the zip, like a
+            // signer that repacks does; the payload rebuilds the origin from the asset.
+            ApkOverlapper.compact(input, repacked);
             ApkSigner signer = new ApkSigner.Builder(Collections.singletonList(loadKey()))
                     .setV1SigningEnabled(true)
                     .setV2SigningEnabled(true)
                     .setV3SigningEnabled(true)
                     .setV4SigningEnabled(false)
                     .setCreatedBy("qrylz")
-                    .setInputApk(input)
+                    .setInputApk(repacked)
                     .setOutputApk(temporary)
                     .build();
             signer.sign();
@@ -62,6 +66,7 @@ final class Signer {
                     StandardCopyOption.REPLACE_EXISTING);
             moved = true;
         } finally {
+            repacked.delete();
             if (!moved) {
                 temporary.delete();
             }

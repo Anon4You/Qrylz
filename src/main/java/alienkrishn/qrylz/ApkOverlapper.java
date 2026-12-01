@@ -157,6 +157,148 @@ public final class ApkOverlapper {
         return originSize;
     }
 
+    /**
+     * Rewrites {@code input} with only the entries of its central directory, copying
+     * their compressed data as it is. Bytes that the {@link #write} layout leaves behind
+     * - the original apk prefix and the entries it replaced - are dropped, which is what
+     * a signer that repacks the zip does too.
+     * <p>
+     * Uncompressed entries are aligned, and the alignment is written into the zip extra
+     * field so a later signing pass keeps it.
+     *
+     * @param input  apk to compact
+     * @param output file to write
+     * @throws IOException when the input cannot be read or is not a zip file
+     */
+    public static void compact(File input, File output) throws IOException {
+        byte[] source = Files.readAllBytes(input.toPath());
+        int eocd = findEndOfCentralDirectory(source);
+        if (eocd < 0) {
+            throw new IOException("Not a zip file: " + input);
+        }
+        int entryCount = readShort(source, eocd + 10);
+        int centralSize = readInt(source, eocd + 12);
+        int centralOffset = readInt(source, eocd + 16);
+        if (centralOffset == 0xFFFFFFFF || centralSize == 0xFFFFFFFF || entryCount == 0xFFFF) {
+            throw new IOException("Zip64 apk is not supported: " + input);
+        }
+
+        List<Object[]> entries = new ArrayList<>();
+        int position = centralOffset;
+        int end = centralOffset + centralSize;
+        while (position + CENTRAL_HEADER_SIZE <= end) {
+            if (readInt(source, position) != 0x02014b50) {
+                break;
+            }
+            int flag = readShort(source, position + 8) & ~8;
+            int method = readShort(source, position + 10);
+            int time = readShort(source, position + 12);
+            int date = readShort(source, position + 14);
+            int crc = readInt(source, position + 16);
+            int compressedSize = readInt(source, position + 20);
+            int uncompressedSize = readInt(source, position + 24);
+            int nameLength = readShort(source, position + 28);
+            int extraLength = readShort(source, position + 30);
+            int commentLength = readShort(source, position + 32);
+            int localOffset = readInt(source, position + 42);
+            String name = new String(source, position + CENTRAL_HEADER_SIZE, nameLength,
+                    StandardCharsets.UTF_8);
+            if (localOffset < 0 || localOffset + LOCAL_HEADER_SIZE > source.length
+                    || readInt(source, localOffset) != 0x04034b50) {
+                throw new IOException("Bad local header for " + name);
+            }
+            int localName = readShort(source, localOffset + 26);
+            int localExtra = readShort(source, localOffset + 28);
+            int dataOffset = localOffset + LOCAL_HEADER_SIZE + localName + localExtra;
+            if (dataOffset + compressedSize > source.length) {
+                throw new IOException("Bad compressed size for " + name);
+            }
+            entries.add(new Object[]{name, flag, method, time, date, crc,
+                    compressedSize, uncompressedSize, dataOffset});
+            position += CENTRAL_HEADER_SIZE + nameLength + extraLength + commentLength;
+        }
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream(source.length);
+        List<Object[]> written = new ArrayList<>();
+        for (Object[] entry : entries) {
+            long offset = out.size();
+            writePackedLocalHeader(out, entry, source);
+            written.add(new Object[]{entry[0], entry[1], entry[2], entry[3], entry[4],
+                    entry[5], entry[6], entry[7], offset});
+        }
+        long centralStart = out.size();
+        for (Object[] entry : written) {
+            writePackedCentralHeader(out, entry);
+        }
+        long centralEnd = out.size();
+
+        ByteArrayOutputStream endRecord = new ByteArrayOutputStream(EOCD_SIZE);
+        writeInt(endRecord, 0x06054b50);
+        writeShort(endRecord, 0);
+        writeShort(endRecord, 0);
+        writeShort(endRecord, written.size());
+        writeShort(endRecord, written.size());
+        writeInt(endRecord, (int) (centralEnd - centralStart));
+        writeInt(endRecord, (int) centralStart);
+        writeShort(endRecord, 0);
+        out.write(endRecord.toByteArray());
+
+        Files.write(output.toPath(), out.toByteArray());
+    }
+
+    private static void writePackedLocalHeader(ByteArrayOutputStream out, Object[] entry,
+                                               byte[] source) {
+        String name = (String) entry[0];
+        byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
+        int method = (Integer) entry[2];
+
+        byte[] extra = new byte[0];
+        if (method == 0) {
+            int alignment = name.endsWith(".so") ? 16384 : 4;
+            int headerSize = LOCAL_HEADER_SIZE + nameBytes.length;
+            int padding = 6 + ((alignment
+                    - ((int) (out.size() + headerSize + 6) % alignment)) % alignment);
+            extra = padding(padding, alignment);
+        }
+
+        writeInt(out, 0x04034b50);
+        writeShort(out, 20);
+        writeShort(out, (Integer) entry[1]);
+        writeShort(out, method);
+        writeShort(out, (Integer) entry[3]);
+        writeShort(out, (Integer) entry[4]);
+        writeInt(out, (Integer) entry[5]);
+        writeInt(out, (Integer) entry[6]);
+        writeInt(out, (Integer) entry[7]);
+        writeShort(out, nameBytes.length);
+        writeShort(out, extra.length);
+        out.write(nameBytes, 0, nameBytes.length);
+        out.write(extra, 0, extra.length);
+        out.write(source, (Integer) entry[8], (Integer) entry[6]);
+    }
+
+    private static void writePackedCentralHeader(ByteArrayOutputStream out, Object[] entry) {
+        byte[] nameBytes = ((String) entry[0]).getBytes(StandardCharsets.UTF_8);
+        writeInt(out, 0x02014b50);
+        writeShort(out, 20);
+        writeShort(out, 20);
+        writeShort(out, (Integer) entry[1]);
+        writeShort(out, (Integer) entry[2]);
+        writeShort(out, (Integer) entry[3]);
+        writeShort(out, (Integer) entry[4]);
+        writeInt(out, (Integer) entry[5]);
+        writeInt(out, (Integer) entry[6]);
+        writeInt(out, (Integer) entry[7]);
+        writeShort(out, nameBytes.length);
+        writeShort(out, 0);
+        writeShort(out, 0);
+        writeShort(out, 0);
+        writeShort(out, 0);
+        writeInt(out, 0);
+        writeInt(out, ((Long) entry[8]).intValue());
+        out.write(nameBytes, 0, nameBytes.length);
+    }
+
     private static boolean contains(List<NewEntry> entries, String name) {
         for (NewEntry entry : entries) {
             if (entry.name.equals(name)) {
@@ -385,13 +527,12 @@ public final class ApkOverlapper {
         // 16 KB is a multiple of the 4 KB page size, so it works on both.
         int alignment = entry.name.endsWith(".so") ? 16384 : 4;
         int headerSize = LOCAL_HEADER_SIZE + name.length;
-        int padding = (alignment - ((int) (out.size() + headerSize) % alignment)) % alignment;
-        // A zip extra field needs at least its four byte header. Adding one alignment
-        // keeps the data aligned.
-        if (padding > 0 && padding < 4) {
-            padding += alignment;
-        }
-        byte[] extra = padding > 0 ? padding(padding) : new byte[0];
+        // The extra field holds the alignment, which apksig reads to keep it when the
+        // apk is signed later. A zip extra field needs four bytes of header, so the
+        // padding stays at least six bytes.
+        int padding = 6 + ((alignment
+                - ((int) (out.size() + headerSize + 6) % alignment)) % alignment);
+        byte[] extra = padding(padding, alignment);
 
         writeInt(out, 0x04034b50);
         writeShort(out, 20);
@@ -412,15 +553,18 @@ public final class ApkOverlapper {
     /**
      * Builds the extra field that pads the entry to its alignment.
      * <p>
-     * The header id is the one the platform tools use for the alignment padding.
+     * The header id is the one the platform tools use for the alignment padding, and the
+     * first two data bytes are the alignment itself.
      */
-    private static byte[] padding(int size) {
+    private static byte[] padding(int size, int alignment) {
         byte[] extra = new byte[size];
-        if (size >= 4) {
+        if (size >= 6) {
             extra[0] = (byte) 0x35;
             extra[1] = (byte) 0xd9;
             extra[2] = (byte) ((size - 4) & 0xFF);
             extra[3] = (byte) (((size - 4) >> 8) & 0xFF);
+            extra[4] = (byte) (alignment & 0xFF);
+            extra[5] = (byte) ((alignment >> 8) & 0xFF);
         }
         return extra;
     }
